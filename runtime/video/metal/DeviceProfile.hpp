@@ -89,6 +89,9 @@ struct Profile {
   Tile previewTile128;
   Tile previewTile64;
   Tile previewTileOut;
+
+  // ---- Prep (text refiner & adaLN) --------------------------------------------------------------------------------
+  const char *prepGemmF32Bias, *prepGemmBf16Bias, *prepGemmBf16, *prepAttention;
 };
 
 // M5 (Apple10): the values and kernels the video engine was tuned with. A kernel name and its Tile must change
@@ -142,9 +145,31 @@ inline constexpr Profile kM5{
     .previewTile128 = {64, 128, 4},
     .previewTile64 = {32, 64, 2},
     .previewTileOut = {32, 16, 1},
+    .prepGemmF32Bias = "prep_gemm_f32_bias",
+    .prepGemmBf16Bias = "prep_gemm_bf16_bias",
+    .prepGemmBf16 = "prep_gemm_bf16",
+    .prepAttention = "prep_attention",
 };
+inline constexpr Profile makeM4Profile() {
+  Profile p = kM5;
+  p.name = "m4";
+  p.appleGpuFamily = 9;
+  p.windowAttention = "dit_window_attention_a9";
+  p.windowAttentionQkFix = "dit_qkfix_window_attention_a9";
+  p.vsaAttention = "dit_vsa_attention_a9";
+  p.vsaAttentionDense = "dit_vsa_attention_dense_a9";
+  p.vsaAttentionQkFix = "dit_vsa_attention_qkfix_a9";
+  p.vsaAttentionQkFixDense = "dit_vsa_attention_qkfix_dense_a9";
+  p.vaeAttention = "vae_attention_a9";
+  p.prepGemmF32Bias = "prep_gemm_f32_bias_a9";
+  p.prepGemmBf16Bias = "prep_gemm_bf16_bias_a9";
+  p.prepGemmBf16 = "prep_gemm_bf16_a9";
+  p.prepAttention = "prep_attention_a9";
+  return p;
+}
+inline constexpr Profile kM4 = makeM4Profile();
 // Every row, by family ascending.
-inline constexpr const Profile *kProfiles[] = {&kM5};
+inline constexpr const Profile *kProfiles[] = {&kM4, &kM5};
 
 // The row of a device: the highest at or below its Apple GPU family. Throws std::invalid_argument for a family below
 // every row's.
