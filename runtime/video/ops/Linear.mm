@@ -19,11 +19,14 @@ void rowChunks(const device::Profile &profile, int32_t rows, Body &&body) {
     body(r0, std::min(profile.maxRowsPerDispatch, rows - r0));
 }
 
-metal::DispatchSize gemmGrid(const device::Profile &profile, int32_t N, int32_t rows) {
-  const device::Tile t = profile.linearTile;
+metal::DispatchSize tileGrid(device::Tile t, int32_t N, int32_t rows) {
   return size3((N + t.tn - 1) / t.tn, (rows + t.tm - 1) / t.tm, 1);
 }
-metal::DispatchSize gemmThreads(const device::Profile &profile) { return size3(profile.linearTile.nsg * 32, 1, 1); }
+metal::DispatchSize tileThreads(device::Tile t) { return size3(t.nsg * 32, 1, 1); }
+metal::DispatchSize gemmGrid(const device::Profile &profile, int32_t N, int32_t rows) {
+  return tileGrid(profile.linearTile, N, rows);
+}
+metal::DispatchSize gemmThreads(const device::Profile &profile) { return tileThreads(profile.linearTile); }
 
 // The up-projection's parameters of a row chunk of m rows; T's view of the chunk at r0.
 LoraUpParams loraUp(const LoraBinding &lora, int32_t m, int32_t segN) {
@@ -183,7 +186,7 @@ void fc1SwiGlu(Encoder &e, const device::Profile &profile, ProducerOut in, int32
       e.bind(lora.b, 7);
       e.bytes(loraUp(lora, m, 2 * F), 8);
     }
-    e.dispatch(gemmGrid(profile, F, m), gemmThreads(profile));
+    e.dispatch(tileGrid(profile.fc1Tile, F, m), tileThreads(profile.fc1Tile));
   });
 }
 

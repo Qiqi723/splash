@@ -37,7 +37,8 @@ struct Profile {
   // ---- DiT --------------------------------------------------------------------------------------------------------
   // Rows per GEMM / producer dispatch: larger M is split so every in-kernel element offset stays below 2^31.
   int32_t maxRowsPerDispatch;
-  Tile linearTile;          // the int8 GEMMs' (qkv, out, to_out_linear, fc1, fc2) and the LoRA down-projections'
+  Tile linearTile;          // the int8 GEMMs' (qkv, out, to_out_linear, fc2) and the LoRA down-projections'
+  Tile fc1Tile;             // ops::fc1SwiGlu (two live destination accumulators: narrower TN avoids Apple9 spills)
   int32_t qkvSwizzle;       // QKV GEMM tile-order swizzle (M-blocks per group), int8 and QKFIX
   int32_t residualSwizzle;  // out / to_out_linear / fc2
   int32_t qkFixTileRows;    // fp16 QKV GEMM of the QKFIX blocks
@@ -101,6 +102,7 @@ inline constexpr Profile kM5{
     .appleGpuFamily = 10,
     .maxRowsPerDispatch = 32768,
     .linearTile = {H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG},
+    .fc1Tile = {H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG},
     .qkvSwizzle = 8,
     .residualSwizzle = 0,
     .qkFixTileRows = H3_QKFIX_TM,
@@ -154,12 +156,22 @@ inline constexpr Profile makeM4Profile() {
   Profile p = kM5;
   p.name = "m4";
   p.appleGpuFamily = 9;
+  p.fc1Tile = {64, 64, 4};
+  p.fc1 = "dit_fc1_swiglu_a9";
+  p.fc1Lora = "dit_fc1_swiglu_lora_post_a9";
   p.windowAttention = "dit_window_attention_a9";
   p.windowAttentionQkFix = "dit_qkfix_window_attention_a9";
   p.vsaAttention = "dit_vsa_attention_a9";
   p.vsaAttentionDense = "dit_vsa_attention_dense_a9";
   p.vsaAttentionQkFix = "dit_vsa_attention_qkfix_a9";
   p.vsaAttentionQkFixDense = "dit_vsa_attention_qkfix_dense_a9";
+  p.vaeBatch = 6;
+  p.vaeQkvTile = {32, 128, 2};
+  p.vaeTile = {64, 64, 4};
+  p.vaeQkv = "vae_qkv_i8_a9";
+  p.vaeGemm = "vae_residual_i8_a9";
+  p.vaeGlu = "vae_glu_i8_a9";
+  p.vaeProj = "vae_proj_f16_a9";
   p.vaeAttention = "vae_attention_a9";
   p.prepGemmF32Bias = "prep_gemm_f32_bias_a9";
   p.prepGemmBf16Bias = "prep_gemm_bf16_bias_a9";
