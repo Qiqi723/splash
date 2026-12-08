@@ -113,7 +113,98 @@ void checkTrainingFreeSparsePolicy() {
   const size_t bytesTfRes = model::MemoryPlan::bytesFor(lay, 0, &resTab);
   require(bytesTf < bytesTrained, "gate-free sparse plan must use less memory than gated VSA (no Gate/OutC)");
   const size_t expectedLseBytes = size_t(H3_DIT_HEADS) * lay.paddedRows() * 8;
-  require(bytesTfRes == bytesTf + expectedLseBytes, "solResidual=true must add exactly H * Spad * 8 bytes for VsaLse");
+  const size_t expectedPooledHalfBytes = size_t(H3_DIT_HEADS) * resTab.paddedTiles() * H3_DIT_HEAD_DIM * 4;
+  require(bytesTfRes == bytesTf + expectedLseBytes + expectedPooledHalfBytes,
+          "solResidual=true must add exactly VsaLse + fp16 PooledKHalf/PooledVHalf bytes");
+  require(tab.minTopk() == tab.topk(), "static top-k mode must have minTopk == topk");
+
+  // Dynamic threshold (Layer 3): head-adaptive mean + beta * std clamped to [minTopk, topk]
+  ops::VsaSpec dynSpec = spec;
+  dynSpec.trainingFreeSparsity = 0.50;  // topk = 112
+  dynSpec.dynamicThreshold = true;
+  dynSpec.dynamicBeta = 1.0;
+  dynSpec.maxSparsity = 0.90;  // ceil(0.10 * 224) = 23, raised to 27 by 3x3x3 local floor
+  const ops::VsaTable dynTab(lay, dynSpec);
+  require(dynTab.topk() == 112, "dynamicThreshold 0.50 floor sparsity must set topk=112");
+  require(dynTab.minTopk() == 27, "dynamicThreshold with local=1 must clamp minTopk up to 3x3x3 local floor 27");
+
+  ops::VsaSpec dynNoLocal = dynSpec;
+  dynNoLocal.localRadiusT = -1;
+  dynNoLocal.localRadiusHW = -1;
+  const ops::VsaTable dynNoLocalTab(lay, dynNoLocal);
+  require(dynNoLocalTab.minTopk() == 23, "dynamicThreshold without local floor must keep minTopk=23 at maxSparsity=0.90");
+
+  ops::VsaSpec badDynNonDense = dynSpec;
+  badDynNonDense.dense = false;
+  badDynNonDense.sparsity = 0.50;
+  rejects([&] { (void)ops::VsaTable(lay, badDynNonDense); }, "dynamicThreshold",
+          "dynamicThreshold on trained VSA accepted");
+
+  ops::VsaSpec badDynBeta = dynSpec;
+  badDynBeta.dynamicBeta = 9.0;
+  rejects([&] { (void)ops::VsaTable(lay, badDynBeta); }, "dynamicBeta", "out-of-range dynamicBeta accepted");
+
+  ops::VsaSpec badDynMaxSp = dynSpec;
+  badDynMaxSp.maxSparsity = 0.40;  // < trainingFreeSparsity (0.50)
+  rejects([&] { (void)ops::VsaTable(lay, badDynMaxSp); }, "maxSparsity",
+          "maxSparsity < trainingFreeSparsity accepted");
+
+  // solResidual validation: must be rejected on gated VSA and on dense-only (trainingFreeSparsity == 0)
+  ops::VsaSpec badResGated;
+  badResGated.dense = false;
+  badResGated.sparsity = 0.75;
+  badResGated.solResidual = true;
+  rejects([&] { (void)ops::VsaTable(lay, badResGated); }, "solResidual", "solResidual on gated VSA accepted");
+
+  ops::VsaSpec badResDenseOnly;
+  badResDenseOnly.dense = true;
+  badResDenseOnly.trainingFreeSparsity = 0.0;
+  badResDenseOnly.solResidual = true;
+  rejects([&] { (void)ops::VsaTable(lay, badResDenseOnly); }, "solResidual",
+          "solResidual without trainingFreeSparsity accepted");
+
+  // SPLASH_PIKA_SPARSE option parser tests
+  {
+    ops::VsaSpec envSpec;
+    envSpec.dense = true;
+    ops::applyPikaSparseConfig(envSpec, "");
+    require(envSpec.trainingFreeSparsity == 0.0 && !envSpec.dynamicThreshold, "empty config must be no-op");
+
+    ops::applyPikaSparseConfig(envSpec, "0.75");
+    require(envSpec.trainingFreeSparsity == 0.75 && !envSpec.dynamicThreshold, "legacy bare float sparsity failed");
+
+    ops::VsaSpec tauOnly;
+    tauOnly.dense = true;
+    ops::applyPikaSparseConfig(tauOnly, "tau=0.7");
+    require(tauOnly.dynamicThreshold && std::abs(tauOnly.dynamicBeta - 0.7) < 1e-9 &&
+                std::abs(tauOnly.trainingFreeSparsity - 0.50) < 1e-9,
+            "tau alone must default trainingFreeSparsity to 0.50");
+
+    ops::VsaSpec explicitMin;
+    explicitMin.dense = true;
+    ops::applyPikaSparseConfig(explicitMin, "min_sparsity=0.40,tau=0.7,max_sparsity=0.85,residual=1");
+    require(explicitMin.dynamicThreshold && std::abs(explicitMin.trainingFreeSparsity - 0.40) < 1e-9 &&
+                std::abs(explicitMin.maxSparsity - 0.85) < 1e-9 && explicitMin.solResidual,
+            "explicit min_sparsity/max_sparsity/residual override failed");
+
+    ops::VsaSpec maxOnly;
+    maxOnly.dense = true;
+    ops::applyPikaSparseConfig(maxOnly, "max_sparsity=0.90");
+    require(maxOnly.trainingFreeSparsity == 0.0 && !maxOnly.dynamicThreshold,
+            "max_sparsity alone must leave sparse routing disabled");
+
+    ops::VsaSpec gatedNoOp;
+    gatedNoOp.dense = false;
+    gatedNoOp.sparsity = 0.90;
+    ops::applyPikaSparseConfig(gatedNoOp, "tau=0.7,residual=1");
+    require(!gatedNoOp.dynamicThreshold && !gatedNoOp.solResidual && gatedNoOp.trainingFreeSparsity == 0.0,
+            "applyPikaSparseConfig must be a no-op for gated VSA");
+
+    ops::VsaSpec badEnv;
+    badEnv.dense = true;
+    rejects([&] { ops::applyPikaSparseConfig(badEnv, "0.75oops"); }, "invalid number", "malformed float accepted");
+    rejects([&] { ops::applyPikaSparseConfig(badEnv, "unknown_opt=1"); }, "unknown option", "unknown option accepted");
+  }
 
   // Invalid trainingFreeSparsity rejected
   ops::VsaSpec badNeg = spec;

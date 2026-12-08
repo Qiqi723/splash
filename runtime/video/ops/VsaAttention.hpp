@@ -13,9 +13,10 @@ namespace splash::video::ops {
 
 struct VsaBuffers {
   BufferView pooledQ, pooledK, pooledV;  // fp32 [56][Tp][128]
+  BufferView pooledKHalf, pooledVHalf;   // fp16 [56][Tp][128]: centered PK and PV for matmul2d Sol residual merge
   BufferView outC;                       // fp32 [56][Tp][128]
   BufferView scores;                     // fp32 [56][Tp][Tp]: routing scores, then their softmax
-  BufferView selected;                   // int32 [56][V][k]
+  BufferView selected;                   // int32 [56][V][k] (-1 padded when dynamicThreshold selects < k)
   BufferView lse;                        // fp32 [56][Spad][2]: (m, l) of fine stage for Sol centroid residual merge
 };
 
@@ -41,9 +42,10 @@ void vsaRoute(Encoder &e, const VsaTable &t, const AttentionBuffers &a, const Vs
 void vsaAttention(Encoder &e, const device::Profile &profile, const VsaTable &t, const AttentionBuffers &a,
                   BufferView qExact, BufferView kExact, const VsaBuffers &v, BufferView out,
                   bool forceDense = false);
-// Sol-Attn style centroid residual merge: adds unselected video tiles' pooled (PK - kmean, PV) weighted by tile size
-// into O via exact Log-Sum-Exp merge with the fine stage's (m, l).
-void vsaResidualMerge(Encoder &e, const VsaTable &t, const AttentionBuffers &a, const VsaBuffers &v, BufferView out);
+// Sol-Attn style centroid residual merge: converts (PK - kmean, PV) to fp16 and merges unselected video tiles into O
+// using MPP matmul2d and exact Log-Sum-Exp combination with the fine stage's (m, l).
+void vsaResidualMerge(Encoder &e, const device::Profile &profile, const VsaTable &t, const AttentionBuffers &a,
+                      const VsaBuffers &v, BufferView out);
 // O + out_c[tile(row)] (.) gate -> Hadamard -> int8, K = 7168 (the out-projection input); dense: O alone.
 void vsaQuantize(Encoder &e, const VsaTable &t, BufferView attention, BufferView gate, const VsaBuffers &v,
                  int32_t rows, int32_t paddedRows, BufferView signs, ProducerOut out);

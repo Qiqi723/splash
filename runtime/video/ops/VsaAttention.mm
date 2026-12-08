@@ -34,6 +34,8 @@ VsaParams params(const VsaTable &t, int32_t rows, int32_t paddedRows, int32_t fl
   p.flags = flags;
   p.score_scale = static_cast<float>(1.0 / std::sqrt(128.0));
   p.qk_scale = static_cast<float>(1.4426950408889634 / std::sqrt(128.0));
+  p.minTopk = t.minTopk();
+  p.dynamicBeta = static_cast<float>(t.spec().dynamicBeta);
   return p;
 }
 
@@ -109,6 +111,7 @@ void vsaRoute(Encoder &e, const VsaTable &t, const AttentionBuffers &a, const Vs
   if (!computeCompress) {
     flags |= 8;  // skip softmax writeback & dit_vsa_compress
     if (t.spec().localRadiusT >= 0 && t.spec().localRadiusHW >= 0) flags |= 4;  // force-keep 3D local neighborhood
+    if (t.spec().dynamicThreshold) flags |= 16;                                 // head-adaptive mean + beta * std
   }
   const VsaParams p = params(t, a.rows, a.paddedRows, flags);
   const uint64_t blocks = static_cast<uint64_t>(computeCompress ? (p.Tp / 32) : ((p.V + 31) / 32));
@@ -136,7 +139,7 @@ void vsaAttention(Encoder &e, const device::Profile &profile, const VsaTable &t,
                   BufferView qExact, BufferView kExact, const VsaBuffers &v, BufferView out, bool forceDense) {
   const bool qkfix = static_cast<bool>(qExact);
   const bool dense = forceDense || !t.hasSparseRouting();
-  const bool writeLse = !dense && !qkfix && t.spec().solResidual;
+  const bool writeLse = !dense && !qkfix && t.hasSolResidual();
   VsaParams p = params(t, a.rows, a.paddedRows, (qkfix ? 1 : 0) | (dense ? 2 : 0) | (writeLse ? 16 : 0));
   if (dense) p.nitems = t.denseItems();
   if (qkfix) {
@@ -164,19 +167,28 @@ void vsaAttention(Encoder &e, const device::Profile &profile, const VsaTable &t,
   e.dispatch(size3(uint64_t(p.nitems) * H, 1, 1), size3(128, 1, 1));
 }
 
-void vsaResidualMerge(Encoder &e, const VsaTable &t, const AttentionBuffers &a, const VsaBuffers &v, BufferView out) {
+void vsaResidualMerge(Encoder &e, const device::Profile &profile, const VsaTable &t, const AttentionBuffers &a,
+                      const VsaBuffers &v, BufferView out) {
   const VsaParams p = params(t, a.rows, a.paddedRows, 0);
-  e.pipeline("dit_vsa_residual_merge");
+  e.pipeline("dit_vsa_residual_prep");
+  e.bind(v.pooledK, 0);
+  e.bind(v.pooledV, 1);
+  e.bind(a.keyMean, 2);
+  e.bind(v.pooledKHalf, 3);
+  e.bind(v.pooledVHalf, 4);
+  e.bytes(p, 5);
+  e.dispatch(size3(t.paddedTiles(), H, 1), size3(128, 1, 1));
+
+  e.pipeline(profile.vsaResidualMerge);
   e.bind(a.qHalf, 0);
-  e.bind(v.pooledK, 1);
-  e.bind(v.pooledV, 2);
-  e.bind(a.keyMean, 3);
-  e.bind(t.tileBuffer(), 4);
-  e.bind(v.selected, 5);
-  e.bind(v.lse, 6);
-  e.bind(out, 7);
-  e.bytes(p, 8);
-  e.dispatch(size3(t.videoTiles(), H, 1), size3(256, 1, 1));
+  e.bind(v.pooledKHalf, 1);
+  e.bind(v.pooledVHalf, 2);
+  e.bind(t.tileBuffer(), 3);
+  e.bind(v.selected, 4);
+  e.bind(v.lse, 5);
+  e.bind(out, 6);
+  e.bytes(p, 7);
+  e.dispatch(size3(t.videoTiles(), H, 1), size3(128, 1, 1));
 }
 
 void vsaQuantize(Encoder &e, const VsaTable &t, BufferView attention, BufferView gate, const VsaBuffers &v,

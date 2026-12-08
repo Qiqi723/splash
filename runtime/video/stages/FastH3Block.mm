@@ -19,6 +19,8 @@ ops::VsaBuffers Dit::vsaBuffers() const {
   v.pooledQ = plan_.view(Tensor::PooledQ);
   v.pooledK = plan_.view(Tensor::PooledK);
   v.pooledV = plan_.view(Tensor::PooledV);
+  v.pooledKHalf = plan_.view(Tensor::PooledKHalf);
+  v.pooledVHalf = plan_.view(Tensor::PooledVHalf);
   v.outC = plan_.view(Tensor::OutC);
   v.selected = plan_.view(Tensor::Selected);
   v.scores = plan_.view(Tensor::VsaScores);
@@ -78,7 +80,7 @@ void Dit::encodeVsaBlock(int step, int block, const BlockBinding &bind, Encoder 
   }
   ops::vsaAttention(e, pr, t, attention, qkfix ? qkfixQkv.qExact : BufferView(),
                     qkfix ? qkfixQkv.kExact : BufferView(), v, attentionOut, useDense);
-  if (!useDense && !qkfix && t.spec().solResidual) ops::vsaResidualMerge(e, t, attention, v, attentionOut);
+  if (!useDense && !qkfix && t.hasSolResidual()) ops::vsaResidualMerge(e, pr, t, attention, v, attentionOut);
   const BufferView hidden = plan_.view(Tensor::Hidden);
   ops::vsaQuantize(e, t, attentionOut, gate, v, M, layout_.paddedRows(), signsFfn, outProjIn);
   ops::gatedResidual(e, pr, outProjIn, M, C, bind.out, w.outScale, x, tags, ada, AdaRow::Gate1,

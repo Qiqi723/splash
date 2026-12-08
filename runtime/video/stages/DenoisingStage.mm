@@ -134,24 +134,6 @@ bool profileOpsEnabled() {
   return sv == "1" || sv == "true" || sv == "TRUE" || sv == "yes" || sv == "YES" || sv == "on" || sv == "ON";
 }
 
-double parseStrictDouble(std::string_view s, std::string_view field) {
-  std::string buf(s);
-  size_t pos = 0;
-  const double v = std::stod(buf, &pos);
-  if (pos != buf.size())
-    throw std::invalid_argument("SPLASH_PIKA_SPARSE: invalid number for " + std::string(field) + ": " + buf);
-  return v;
-}
-
-int32_t parseStrictInt(std::string_view s, std::string_view field) {
-  std::string buf(s);
-  size_t pos = 0;
-  const int v = std::stoi(buf, &pos);
-  if (pos != buf.size())
-    throw std::invalid_argument("SPLASH_PIKA_SPARSE: invalid integer for " + std::string(field) + ": " + buf);
-  return static_cast<int32_t>(v);
-}
-
 std::string_view opBucket(std::string_view name) {
   if (name.starts_with("dit_vsa_attention") || name.starts_with("dit_window_attention") ||
       name.starts_with("dit_window_combine") || name.starts_with("dit_qkfix_window"))
@@ -172,36 +154,13 @@ std::string_view opBucket(std::string_view name) {
 }
 
 // Optional experiment flag for gate-free dense FastH3 models (pika-6 / pika-ref2va-6):
-//   SPLASH_PIKA_SPARSE=0.7
-//   SPLASH_PIKA_SPARSE=0.75,dense_steps=1,dense_head=2,dense_tail=0,dense_qkfix=1,local_t=1,local_hw=1
-//   (shorthand: local=-1 disables 3D local neighborhood force-keep; local=0 keeps self tile; local=1 keeps 3x3x3)
+//   SPLASH_PIKA_SPARSE=0.75,dense_steps=2,dense_head=2,dense_tail=0,dense_qkfix=1,local_t=1,local_hw=1,residual=1
+//   SPLASH_PIKA_SPARSE=0.50,tau=1.0,max_sparsity=0.90,dense_steps=2,residual=1
+//   (when tau is set, sparsity acts as min-sparsity cap [default 0.50] and max_sparsity sets the floor [default 0.90];
+//    local=-1 disables 3D local neighborhood force-keep; local=0 keeps self tile; local=1 keeps 3x3x3)
 void applyPikaSparseEnv(ops::VsaSpec &spec) {
-  if (!spec.dense) return;
   const char *raw = std::getenv("SPLASH_PIKA_SPARSE");
-  if (!raw || !raw[0]) return;
-  std::string_view s(raw);
-  while (!s.empty()) {
-    const size_t comma = s.find(',');
-    const std::string_view tok = comma == std::string_view::npos ? s : s.substr(0, comma);
-    s = comma == std::string_view::npos ? std::string_view{} : s.substr(comma + 1);
-    if (tok.empty()) continue;
-    const size_t eq = tok.find('=');
-    if (eq == std::string_view::npos) {
-      spec.trainingFreeSparsity = parseStrictDouble(tok, "sparsity");
-    } else {
-      const std::string_view k = tok.substr(0, eq), v = tok.substr(eq + 1);
-      if (k == "sparsity") spec.trainingFreeSparsity = parseStrictDouble(v, k);
-      else if (k == "dense_steps") spec.denseSteps = parseStrictInt(v, k);
-      else if (k == "dense_head") spec.densePrefixBlocks = parseStrictInt(v, k);
-      else if (k == "dense_tail") spec.denseSuffixBlocks = parseStrictInt(v, k);
-      else if (k == "dense_qkfix") spec.denseQkFix = parseStrictInt(v, k) != 0;
-      else if (k == "local") spec.localRadiusT = spec.localRadiusHW = parseStrictInt(v, k);
-      else if (k == "local_t") spec.localRadiusT = parseStrictInt(v, k);
-      else if (k == "local_hw") spec.localRadiusHW = parseStrictInt(v, k);
-      else if (k == "residual") spec.solResidual = parseStrictInt(v, k) != 0;
-      else throw std::invalid_argument("SPLASH_PIKA_SPARSE: unknown option " + std::string(k));
-    }
-  }
+  if (raw && raw[0]) ops::applyPikaSparseConfig(spec, raw);
 }
 
 } // namespace
@@ -249,14 +208,17 @@ Dit::Dit(metal::MetalBackend &backend, const device::Profile &profile, const ops
     const ops::VsaSpec &vs = vsa_->spec();
     if (vs.dense && vs.trainingFreeSparsity > 0.0) {
       splash::logLine(std::format(
-          "H3 DiT M={} L={} C={} Na={} F={} Spad={} Pika-Sparse tiles={} video_tiles={} ({}x{}x{}) topk={} "
-          "(tf_sparsity {:.2f}, sparse_density={:.4f}, dense_steps={}, dense_head={}, dense_tail={}, dense_qkfix={}, "
-          "local={}x{}, residual={}) qkfix={} stream_slots={} weights_MB={:.0f} activations_MB={:.0f} device_MB={:.0f}",
+          "H3 DiT M={} L={} C={} Na={} F={} Spad={} Pika-Sparse tiles={} video_tiles={} ({}x{}x{}) topk={}{} "
+          "(tf_sparsity {:.2f}, {}={:.4f}, dense_steps={}, dense_head={}, dense_tail={}, dense_qkfix={}, "
+          "local={}x{}, residual={}{}) qkfix={} stream_slots={} weights_MB={:.0f} activations_MB={:.0f} device_MB={:.0f}",
           M, layout_.text, layout_.cond, layout_.audio, layout_.frames, layout_.paddedRows(), vsa_->tiles(),
-          vsa_->videoTiles(), vsa_->tilesT(), vsa_->tilesH(), vsa_->tilesW(), vsa_->topk(), vs.trainingFreeSparsity,
-          vsa_->density(), vs.denseSteps, vs.densePrefixBlocks, vs.denseSuffixBlocks, vs.denseQkFix ? 1 : 0,
-          vs.localRadiusT, vs.localRadiusHW, vs.solResidual ? 1 : 0, weights_->qkfixBlocks().size(),
-          stream_ ? stream_->slots() : 0, weightsMb, plan_.totalBytes() / 1048576.0, deviceMb(backend_)));
+          vsa_->videoTiles(), vsa_->tilesT(), vsa_->tilesH(), vsa_->tilesW(), vsa_->topk(),
+          vs.dynamicThreshold ? std::format("[min={}]", vsa_->minTopk()) : std::string(), vs.trainingFreeSparsity,
+          vs.dynamicThreshold ? "topk_est_density" : "sparse_density", vsa_->density(), vs.denseSteps,
+          vs.densePrefixBlocks, vs.denseSuffixBlocks, vs.denseQkFix ? 1 : 0, vs.localRadiusT, vs.localRadiusHW,
+          vs.solResidual ? 1 : 0, vs.dynamicThreshold ? std::format(", tau={:.2f}", vs.dynamicBeta) : std::string(),
+          weights_->qkfixBlocks().size(), stream_ ? stream_->slots() : 0, weightsMb, plan_.totalBytes() / 1048576.0,
+          deviceMb(backend_)));
     } else {
       splash::logLine(std::format("H3 DiT M={} L={} C={} Na={} F={} Spad={} VSA tiles={} video_tiles={} topk={} "
                                   "(sparsity {:.2f}) density={:.4f} qkfix={} stream_slots={} weights_MB={:.0f} "

@@ -40,7 +40,8 @@ enum class Tensor : uint8_t {
   ValueFeatures, StatsA, StatsB, Inverse, TextA, TextB, TextInverse, Pivots, TextPivots, ScanPre, ScanSuf,
   ScanStart, ScanScratch, LinearState, StateScale, Bounds, Readout, BranchIn, BranchRowScale,
   // FastH3 (VSA)
-  Gate, PooledQ, PooledK, PooledV, OutC, Selected, ResidualPacked, TagsPacked, VsaScores, VsaLse,
+  Gate, PooledQ, PooledK, PooledV, PooledKHalf, PooledVHalf, OutC, Selected, ResidualPacked, TagsPacked, VsaScores,
+  VsaLse,
   Count
 };
 

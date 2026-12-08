@@ -164,7 +164,13 @@ void MemoryPlan::layOut(const ops::SequenceLayout &lay, int32_t partialSlots, co
       "compress -> VSA producer");
   set(Tensor::Selected, "VSA selected video tiles int32 [56][V][k]", Slab::VsaSelected, 0, H * Vt * k * 4,
       "route -> attention");
-  const bool hasResidual = hasRouting && vsa->spec().solResidual;
+  const bool hasResidual = vsa && vsa->hasSolResidual();
+  const size_t pooledHalf = H * Tp * HD * 2;
+  // Gate-free models never use OutC, so Slab::VsaOutC holds the fp16 centered PK / PV for matmul2d residual merge.
+  set(Tensor::PooledKHalf, "VSA centered tile keys fp16 [56][Tp][128]", Slab::VsaOutC, 0,
+      hasResidual ? pooledHalf : 0, "residual prep -> residual merge");
+  set(Tensor::PooledVHalf, "VSA tile values fp16 [56][Tp][128]", Slab::VsaOutC, hasResidual ? pooledHalf : 0,
+      hasResidual ? pooledHalf : 0, "residual prep -> residual merge");
   set(Tensor::VsaLse, "VSA fine-stage (m, l) fp32 [56][Spad][2]", Slab::VsaLse, 0, hasResidual ? H * Spad * 8 : 0,
       "attention -> residual merge");
   set(Tensor::ResidualPacked, "residual in packed order bf16 [M][5376]", Slab::QkHidden, 0, vsa ? M * D * 2 : 0,

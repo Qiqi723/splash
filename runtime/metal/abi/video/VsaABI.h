@@ -28,7 +28,10 @@ struct VsaParams {
                                      //       bit1: dense (every query chunk attends to [0, M); no gate term),
                                      //       bit2: force-keep 3D local tile neighborhood in dit_vsa_route,
                                      //       bit3: skip softmax writeback in dit_vsa_route (no compression branch),
-                                     //       bit4: write fine-stage (m, l) LSE in dit_vsa_attention for residual merge
+                                     //       bit4: dit_vsa_attention -> write fine-stage (m, l) LSE for residual merge;
+                                     //             dit_vsa_route -> head-adaptive dynamic threshold (mu + dynamicBeta * sigma)
   float score_scale;  // 1 / sqrt(128) (routing scores)
-  float qk_scale;     // QKFIX attention: log2(e) / sqrt(128)
+  float qk_scale;     // QKFIX attention / residual merge: log2(e) / sqrt(128)
+  int32_t minTopk;    // lower bound on kept video tiles per (head, qt) in dynamic-threshold routing
+  float dynamicBeta;  // beta in thresh = mean + beta * std (dit_vsa_route flags bit4)
 };

@@ -58,6 +58,7 @@ struct Profile {
   // ... and the attention kernels
   const char *windowAttention, *windowAttentionQkFix;  // ops::window, ops::windowQkFix
   const char *vsaAttention, *vsaAttentionDense, *vsaAttentionQkFix, *vsaAttentionQkFixDense;  // ops::vsaAttention
+  const char *vsaResidualMerge;                                                                // ops::vsaResidualMerge
 
   // ---- Video VAE --------------------------------------------------------------------------------------------------
   int32_t vaeBatch;  // tile-clips per layer dispatch (768p-tuned: 28 tiles = 4 x 7; 480p 12 / 15)
@@ -124,6 +125,7 @@ inline constexpr Profile kM5{
     .vsaAttentionDense = "dit_vsa_attention_dense",
     .vsaAttentionQkFix = "dit_vsa_attention_qkfix",
     .vsaAttentionQkFixDense = "dit_vsa_attention_qkfix_dense",
+    .vsaResidualMerge = "dit_vsa_residual_merge",
     .vaeBatch = 7,
     .vaeQkvTile = {H3_VAE_QKV_TM, H3_VAE_TN, H3_VAE_NSG},
     .vaeTile = {H3_VAE_TM, H3_VAE_TN, H3_VAE_NSG},
@@ -165,6 +167,7 @@ inline constexpr Profile makeM4Profile() {
   p.vsaAttentionDense = "dit_vsa_attention_dense_a9";
   p.vsaAttentionQkFix = "dit_vsa_attention_qkfix_a9";
   p.vsaAttentionQkFixDense = "dit_vsa_attention_qkfix_dense_a9";
+  p.vsaResidualMerge = "dit_vsa_residual_merge_a9";
   p.vaeBatch = 6;
   p.vaeQkvTile = {32, 128, 2};
   p.vaeTile = {64, 64, 4};

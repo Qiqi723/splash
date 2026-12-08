@@ -15,6 +15,7 @@
 #include "video/ops/Geometry.hpp"
 
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace splash::video::ops {
@@ -37,6 +38,9 @@ struct VsaSpec {
   int32_t localRadiusT = 1;       // force-keep |dt| <= localRadiusT, |dh|,|dw| <= localRadiusHW (<0 disables)
   int32_t localRadiusHW = 1;
   bool solResidual = false;       // Sol-Attn style centroid residual compensation (LSE merge of unselected video tiles)
+  bool dynamicThreshold = false;  // Layer 3: head-adaptive threshold (mean + dynamicBeta * std) per (head, query tile)
+  double dynamicBeta = 0.0;       // beta in thresh = mean + beta * std
+  double maxSparsity = 0.90;      // floor on kept video tiles: minTopk = max(localFloor, ceil((1 - maxSparsity) * V))
 };
 
 class VsaTable {
@@ -53,9 +57,11 @@ public:
   [[nodiscard]] int32_t videoRows() const { return videoRows_; }
   [[nodiscard]] int32_t rows() const { return static_cast<int32_t>(order_.size()); }
   [[nodiscard]] int32_t topk() const { return topk_; }
+  [[nodiscard]] int32_t minTopk() const { return minTopk_; }
   [[nodiscard]] const VsaSpec &spec() const { return spec_; }
   [[nodiscard]] bool hasCompressionGate() const { return !spec_.dense; }
   [[nodiscard]] bool hasSparseRouting() const { return !spec_.dense || spec_.trainingFreeSparsity > 0.0; }
+  [[nodiscard]] bool hasSolResidual() const { return hasSparseRouting() && !hasCompressionGate() && spec_.solResidual; }
   [[nodiscard]] bool shouldRunDense(int step, int block, bool qkfix) const;
   // fraction of (query, key) pairs the fine stage computes
   [[nodiscard]] double density() const { return density_; }
@@ -86,12 +92,15 @@ public:
 
 private:
   VsaSpec spec_;
-  int32_t videoTiles_ = 0, videoRows_ = 0, topk_ = 0;
+  int32_t videoTiles_ = 0, videoRows_ = 0, topk_ = 0, minTopk_ = 0;
   int32_t tilesT_ = 0, tilesH_ = 0, tilesW_ = 0;
   double density_ = 0;
   std::vector<int32_t> order_, inverse_, tiles_, rowTile_, items_, denseTiles_, denseItems_;
   metal::MetalBuffer orderBuffer_, inverseBuffer_, tileBuffer_, rowTileBuffer_, itemBuffer_, denseTileBuffer_,
       denseItemBuffer_;
 };
+
+// Parses SPLASH_PIKA_SPARSE option string into `spec` when `spec.dense` is true (no-op for gated VSA models).
+void applyPikaSparseConfig(VsaSpec &spec, std::string_view raw);
 
 } // namespace splash::video::ops
