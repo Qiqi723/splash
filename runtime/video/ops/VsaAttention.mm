@@ -19,6 +19,11 @@ VsaParams params(const VsaTable &t, int32_t rows, int32_t paddedRows, int32_t fl
   p.H = H;
   p.T = t.tiles();
   p.Tp = t.paddedTiles();
+  p.tilesH = t.tilesH();
+  p.tilesW = t.tilesW();
+  const int32_t radT = std::max(0, t.spec().localRadiusT);
+  const int32_t radHW = std::max(0, t.spec().localRadiusHW);
+  p.localRadii = (radT & 0xFFFF) | ((radHW & 0xFFFF) << 16);
   p.V = t.videoTiles();
   p.Nv = t.videoRows();
   p.topk = t.topk();
@@ -99,9 +104,14 @@ void vsaPool(Encoder &e, const VsaTable &t, const AttentionBuffers &a, BufferVie
   e.dispatch(size3(t.tiles(), H, 1), size3(128, 1, 1));
 }
 
-void vsaRoute(Encoder &e, const VsaTable &t, const AttentionBuffers &a, const VsaBuffers &v) {
-  const VsaParams p = params(t, a.rows, a.paddedRows, 0);
-  const uint64_t blocks = static_cast<uint64_t>(p.Tp / 32);
+void vsaRoute(Encoder &e, const VsaTable &t, const AttentionBuffers &a, const VsaBuffers &v, bool computeCompress) {
+  int32_t flags = 0;
+  if (!computeCompress) {
+    flags |= 8;  // skip softmax writeback & dit_vsa_compress
+    if (t.spec().localRadiusT >= 0 && t.spec().localRadiusHW >= 0) flags |= 4;  // force-keep 3D local neighborhood
+  }
+  const VsaParams p = params(t, a.rows, a.paddedRows, flags);
+  const uint64_t blocks = static_cast<uint64_t>(computeCompress ? (p.Tp / 32) : ((p.V + 31) / 32));
   e.pipeline("dit_vsa_scores");
   e.bind(v.pooledQ, 0);
   e.bind(v.pooledK, 1);
@@ -112,7 +122,8 @@ void vsaRoute(Encoder &e, const VsaTable &t, const AttentionBuffers &a, const Vs
   e.bind(v.scores, 0);
   e.bind(v.selected, 1);
   e.bytes(p, 2);
-  e.dispatch(size3(t.tiles(), H, 1), size3(H3_VSA_ROUTE_THREADS, 1, 1));
+  e.dispatch(size3(computeCompress ? t.tiles() : t.videoTiles(), H, 1), size3(H3_VSA_ROUTE_THREADS, 1, 1));
+  if (!computeCompress) return;
   e.pipeline("dit_vsa_compress");
   e.bind(v.scores, 0);
   e.bind(v.pooledV, 1);
@@ -122,9 +133,11 @@ void vsaRoute(Encoder &e, const VsaTable &t, const AttentionBuffers &a, const Vs
 }
 
 void vsaAttention(Encoder &e, const device::Profile &profile, const VsaTable &t, const AttentionBuffers &a,
-                  BufferView qExact, BufferView kExact, const VsaBuffers &v, BufferView out) {
-  const bool qkfix = static_cast<bool>(qExact), dense = t.spec().dense;
-  VsaParams p = params(t, a.rows, a.paddedRows, (qkfix ? 1 : 0) | (dense ? 2 : 0));
+                  BufferView qExact, BufferView kExact, const VsaBuffers &v, BufferView out, bool forceDense) {
+  const bool qkfix = static_cast<bool>(qExact);
+  const bool dense = forceDense || !t.hasSparseRouting();
+  const bool writeLse = !dense && !qkfix && t.spec().solResidual;
+  VsaParams p = params(t, a.rows, a.paddedRows, (qkfix ? 1 : 0) | (dense ? 2 : 0) | (writeLse ? 16 : 0));
   if (dense) p.nitems = t.denseItems();
   if (qkfix) {
     e.pipeline(dense ? profile.vsaAttentionQkFixDense : profile.vsaAttentionQkFix);
@@ -147,17 +160,33 @@ void vsaAttention(Encoder &e, const device::Profile &profile, const VsaTable &t,
   e.bind(dense ? t.denseItemBuffer() : t.itemBuffer(), 7);
   e.bind(dense ? t.denseTileBuffer() : t.tileBuffer(), 8);
   e.bind(dense ? t.denseTileBuffer() : v.selected, 9);  // dense: no selection read
+  if (!dense && !qkfix) e.bind(writeLse ? v.lse : a.qScale, 10);  // LSE unused unless flags & 16
   e.dispatch(size3(uint64_t(p.nitems) * H, 1, 1), size3(128, 1, 1));
+}
+
+void vsaResidualMerge(Encoder &e, const VsaTable &t, const AttentionBuffers &a, const VsaBuffers &v, BufferView out) {
+  const VsaParams p = params(t, a.rows, a.paddedRows, 0);
+  e.pipeline("dit_vsa_residual_merge");
+  e.bind(a.qHalf, 0);
+  e.bind(v.pooledK, 1);
+  e.bind(v.pooledV, 2);
+  e.bind(a.keyMean, 3);
+  e.bind(t.tileBuffer(), 4);
+  e.bind(v.selected, 5);
+  e.bind(v.lse, 6);
+  e.bind(out, 7);
+  e.bytes(p, 8);
+  e.dispatch(size3(t.videoTiles(), H, 1), size3(256, 1, 1));
 }
 
 void vsaQuantize(Encoder &e, const VsaTable &t, BufferView attention, BufferView gate, const VsaBuffers &v,
                  int32_t rows, int32_t paddedRows, BufferView signs, ProducerOut out) {
-  const bool dense = t.spec().dense;
-  const VsaParams p = params(t, rows, paddedRows, dense ? 2 : 0);
+  const bool noGate = !t.hasCompressionGate();
+  const VsaParams p = params(t, rows, paddedRows, noGate ? 2 : 0);
   e.pipeline("dit_producer_vsa");
   e.bind(attention, 0);
-  e.bind(dense ? attention : gate, 1);  // dense: O alone, gate and out_c unread
-  e.bind(dense ? attention : v.outC, 2);
+  e.bind(noGate ? attention : gate, 1);  // gate-free: O alone, gate and out_c unread
+  e.bind(noGate ? attention : v.outC, 2);
   e.bind(t.rowTileBuffer(), 3);
   e.bind(out.q, 4);
   e.bind(out.scale, 5);

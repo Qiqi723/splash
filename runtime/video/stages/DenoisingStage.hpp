@@ -78,7 +78,7 @@ public:
   // one block rather than one step. The weight stream is then mid-sequence: the Dit runs no forward after it.
   void forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const float *videoIn, const float *audioIn,
                float *videoOut, float *audioOut, ForwardStats &stats,
-               const std::function<bool()> &cancelled = {});
+               const std::function<bool()> &cancelled = {}, int step = 0);
   // Blocks per forward: all 50, or the first ones only (the quick synthetic check of dev/tests runs 1).
   void setBlocks(int blocks) { blocks_ = blocks; }
   [[nodiscard]] const ops::SequenceLayout &layout() const { return layout_; }
@@ -94,8 +94,8 @@ private:
 
   [[nodiscard]] BlockBinding residentBinding(int block) const;
   // Encodes block `block`, its kernels in order.
-  void encodeBlock(int block, const BlockBinding &weights, Encoder &e) const;
-  void encodeVsaBlock(int block, const BlockBinding &weights, Encoder &e) const;  // stages/FastH3Block.mm
+  void encodeBlock(int step, int block, const BlockBinding &weights, Encoder &e) const;
+  void encodeVsaBlock(int step, int block, const BlockBinding &weights, Encoder &e) const;  // stages/FastH3Block.mm
   [[nodiscard]] ops::VsaBuffers vsaBuffers() const;
   [[nodiscard]] ops::AttentionBuffers attentionBuffers() const;
   [[nodiscard]] ops::BranchBuffers branchBuffers() const;

@@ -1,5 +1,6 @@
 #include "video/ops/VsaTable.hpp"
 
+#include "metal/abi/video/Layout.h"
 #include "metal/abi/video/VsaABI.h"
 
 #include <algorithm>
@@ -16,7 +17,17 @@ VsaTable::VsaTable(const SequenceLayout &lay, const VsaSpec &spec) : spec_(spec)
         std::format("VSA: tile {}x{}x{}, the kernels take 64-token tiles", spec.tileT, spec.tileH, spec.tileW));
   if (!(spec.sparsity >= 0.0 && spec.sparsity < 1.0)) throw std::invalid_argument("VSA: sparsity must be in [0, 1)");
   if (spec.dense && spec.sparsity != 0.0) throw std::invalid_argument("VSA: dense attention at sparsity 0 only");
+  if (!(spec.trainingFreeSparsity >= 0.0 && spec.trainingFreeSparsity < 1.0))
+    throw std::invalid_argument("VSA: trainingFreeSparsity must be in [0, 1)");
+  if (spec.denseSteps < 0 || spec.densePrefixBlocks < 0 || spec.densePrefixBlocks > H3_DIT_BLOCKS ||
+      spec.denseSuffixBlocks < 0 || spec.denseSuffixBlocks > H3_DIT_BLOCKS)
+    throw std::invalid_argument("VSA: dense step/block protection counts out of range");
+  if (spec.localRadiusT < -1 || spec.localRadiusT > 255 || spec.localRadiusHW < -1 || spec.localRadiusHW > 255)
+    throw std::invalid_argument("VSA: local neighborhood radius must be in [-1, 255]");
   const int32_t F = lay.frames, GH = lay.gridH, GW = lay.gridW, M = lay.rows();
+  tilesT_ = (F + spec.tileT - 1) / spec.tileT;
+  tilesH_ = (GH + spec.tileH - 1) / spec.tileH;
+  tilesW_ = (GW + spec.tileW - 1) / spec.tileW;
   const int32_t v0 = lay.videoStart();
   order_.reserve(M);
   auto tile = [&](int32_t start, int32_t n) {
@@ -53,7 +64,15 @@ VsaTable::VsaTable(const SequenceLayout &lay, const VsaSpec &spec) : spec_(spec)
     for (int32_t r = 0; r < tiles_[2 * j + 1]; ++r) rowTile_[tiles_[2 * j] + r] = j;
   // FastVideo compute_topk: max(1, min(ceil((1 - sparsity) * V), V)), in double as Python
   const int32_t V = videoTiles_;
-  topk_ = std::max(1, std::min(static_cast<int32_t>(std::ceil((1.0 - spec.sparsity) * V)), V));
+  const double activeSparsity = spec.dense ? spec.trainingFreeSparsity : spec.sparsity;
+  topk_ = std::max(1, std::min(static_cast<int32_t>(std::ceil((1.0 - activeSparsity) * V)), V));
+  if (spec.dense && spec.trainingFreeSparsity > 0.0 && spec.localRadiusT >= 0 && spec.localRadiusHW >= 0) {
+    const int32_t maxLocalT = std::min(tilesT_, 2 * spec.localRadiusT + 1);
+    const int32_t maxLocalH = std::min(tilesH_, 2 * spec.localRadiusHW + 1);
+    const int32_t maxLocalW = std::min(tilesW_, 2 * spec.localRadiusHW + 1);
+    const int32_t maxLocal = maxLocalT * maxLocalH * maxLocalW;
+    topk_ = std::max(topk_, std::min(V, maxLocal));
+  }
   // items: prefix tiles (dense, longest) first, then the video tiles
   for (int32_t j = V; j < T; ++j) items_.push_back(j);
   for (int32_t j = 0; j < V; ++j) items_.push_back(j);
@@ -66,8 +85,18 @@ VsaTable::VsaTable(const SequenceLayout &lay, const VsaSpec &spec) : spec_(spec)
       denseTiles_.push_back(r);
       denseTiles_.push_back(std::min(H3_VSA_TILE, M - r));
     }
-    density_ = 1.0;
+    if (spec.trainingFreeSparsity == 0.0) density_ = 1.0;
   }
+}
+
+bool VsaTable::shouldRunDense(int step, int block, bool qkfix) const {
+  if (!spec_.dense) return false;
+  if (spec_.trainingFreeSparsity <= 0.0) return true;
+  if (step < spec_.denseSteps) return true;
+  if (block < spec_.densePrefixBlocks) return true;
+  if (block >= H3_DIT_BLOCKS - spec_.denseSuffixBlocks) return true;
+  if (qkfix && spec_.denseQkFix) return true;
+  return false;
 }
 
 void VsaTable::upload(metal::MetalBackend &backend) {

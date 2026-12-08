@@ -13,11 +13,17 @@
 #include "video/ops/QkFix.hpp"
 #include "video/ops/RowLayout.hpp"
 
+#include <algorithm>
 #include <cmath>
-#include <string>
+#include <cstdlib>
 #include <cstring>
 #include <format>
+#include <map>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
 
 namespace splash::video {
 namespace {
@@ -121,6 +127,83 @@ bool allFinite(const std::vector<float> &v) {
   return true;
 }
 
+bool profileOpsEnabled() {
+  const char *v = std::getenv("SPLASH_VIDEO_PROFILE_OPS");
+  if (!v || !v[0]) return false;
+  const std::string_view sv(v);
+  return sv == "1" || sv == "true" || sv == "TRUE" || sv == "yes" || sv == "YES" || sv == "on" || sv == "ON";
+}
+
+double parseStrictDouble(std::string_view s, std::string_view field) {
+  std::string buf(s);
+  size_t pos = 0;
+  const double v = std::stod(buf, &pos);
+  if (pos != buf.size())
+    throw std::invalid_argument("SPLASH_PIKA_SPARSE: invalid number for " + std::string(field) + ": " + buf);
+  return v;
+}
+
+int32_t parseStrictInt(std::string_view s, std::string_view field) {
+  std::string buf(s);
+  size_t pos = 0;
+  const int v = std::stoi(buf, &pos);
+  if (pos != buf.size())
+    throw std::invalid_argument("SPLASH_PIKA_SPARSE: invalid integer for " + std::string(field) + ": " + buf);
+  return static_cast<int32_t>(v);
+}
+
+std::string_view opBucket(std::string_view name) {
+  if (name.starts_with("dit_vsa_attention") || name.starts_with("dit_window_attention") ||
+      name.starts_with("dit_window_combine") || name.starts_with("dit_qkfix_window"))
+    return "attn_core";
+  if (name.starts_with("dit_vsa_residual")) return "vsa_residual";
+  if (name.starts_with("dit_vsa_pool") || name.starts_with("dit_vsa_scores") || name.starts_with("dit_vsa_route") ||
+      name.starts_with("dit_vsa_compress"))
+    return "vsa_route";
+  if (name.starts_with("dit_attention_")) return "attn_prep";
+  if (name.starts_with("dit_qkv") || name.starts_with("dit_qkfix_qkv") || name.starts_with("dit_qkfix_norm"))
+    return "qkv_gemm";
+  if (name.starts_with("dit_fc1")) return "fc1_gemm";
+  if (name.starts_with("dit_gated_residual")) return "out_fc2_gemm";
+  if (name.starts_with("dit_lora_down")) return "lora_down";
+  if (name.starts_with("dit_producer")) return "producers";
+  if (name.starts_with("vdn_")) return "linear_branch";
+  return "other";
+}
+
+// Optional experiment flag for gate-free dense FastH3 models (pika-6 / pika-ref2va-6):
+//   SPLASH_PIKA_SPARSE=0.7
+//   SPLASH_PIKA_SPARSE=0.75,dense_steps=1,dense_head=2,dense_tail=0,dense_qkfix=1,local_t=1,local_hw=1
+//   (shorthand: local=-1 disables 3D local neighborhood force-keep; local=0 keeps self tile; local=1 keeps 3x3x3)
+void applyPikaSparseEnv(ops::VsaSpec &spec) {
+  if (!spec.dense) return;
+  const char *raw = std::getenv("SPLASH_PIKA_SPARSE");
+  if (!raw || !raw[0]) return;
+  std::string_view s(raw);
+  while (!s.empty()) {
+    const size_t comma = s.find(',');
+    const std::string_view tok = comma == std::string_view::npos ? s : s.substr(0, comma);
+    s = comma == std::string_view::npos ? std::string_view{} : s.substr(comma + 1);
+    if (tok.empty()) continue;
+    const size_t eq = tok.find('=');
+    if (eq == std::string_view::npos) {
+      spec.trainingFreeSparsity = parseStrictDouble(tok, "sparsity");
+    } else {
+      const std::string_view k = tok.substr(0, eq), v = tok.substr(eq + 1);
+      if (k == "sparsity") spec.trainingFreeSparsity = parseStrictDouble(v, k);
+      else if (k == "dense_steps") spec.denseSteps = parseStrictInt(v, k);
+      else if (k == "dense_head") spec.densePrefixBlocks = parseStrictInt(v, k);
+      else if (k == "dense_tail") spec.denseSuffixBlocks = parseStrictInt(v, k);
+      else if (k == "dense_qkfix") spec.denseQkFix = parseStrictInt(v, k) != 0;
+      else if (k == "local") spec.localRadiusT = spec.localRadiusHW = parseStrictInt(v, k);
+      else if (k == "local_t") spec.localRadiusT = parseStrictInt(v, k);
+      else if (k == "local_hw") spec.localRadiusHW = parseStrictInt(v, k);
+      else if (k == "residual") spec.solResidual = parseStrictInt(v, k) != 0;
+      else throw std::invalid_argument("SPLASH_PIKA_SPARSE: unknown option " + std::string(k));
+    }
+  }
+}
+
 } // namespace
 
 Dit::Dit(metal::MetalBackend &backend, const device::Profile &profile, const ops::VideoGeometry &geometry,
@@ -163,13 +246,26 @@ Dit::Dit(metal::MetalBackend &backend, const device::Profile &profile, const ops
     condAudio_.assign(inputs.condAudio, inputs.condAudio + size_t(layout_.condAudio) * H3_DIT_AUDIO_CHANNELS);
   const double weightsMb = (weights_->residentBytes() + (stream_ ? stream_->slotBytes() : 0)) / 1048576.0;
   if (vsa_) {
-    splash::logLine(std::format("H3 DiT M={} L={} C={} Na={} F={} Spad={} VSA tiles={} video_tiles={} topk={} "
-                                "(sparsity {:.2f}) density={:.4f} qkfix={} stream_slots={} weights_MB={:.0f} "
-                                "activations_MB={:.0f} device_MB={:.0f}",
-                                M, layout_.text, layout_.cond, layout_.audio, layout_.frames, layout_.paddedRows(),
-                                vsa_->tiles(), vsa_->videoTiles(), vsa_->topk(), vsa_->spec().sparsity,
-                                vsa_->density(), weights_->qkfixBlocks().size(), stream_ ? stream_->slots() : 0, weightsMb,
-                                plan_.totalBytes() / 1048576.0, deviceMb(backend_)));
+    const ops::VsaSpec &vs = vsa_->spec();
+    if (vs.dense && vs.trainingFreeSparsity > 0.0) {
+      splash::logLine(std::format(
+          "H3 DiT M={} L={} C={} Na={} F={} Spad={} Pika-Sparse tiles={} video_tiles={} ({}x{}x{}) topk={} "
+          "(tf_sparsity {:.2f}, sparse_density={:.4f}, dense_steps={}, dense_head={}, dense_tail={}, dense_qkfix={}, "
+          "local={}x{}, residual={}) qkfix={} stream_slots={} weights_MB={:.0f} activations_MB={:.0f} device_MB={:.0f}",
+          M, layout_.text, layout_.cond, layout_.audio, layout_.frames, layout_.paddedRows(), vsa_->tiles(),
+          vsa_->videoTiles(), vsa_->tilesT(), vsa_->tilesH(), vsa_->tilesW(), vsa_->topk(), vs.trainingFreeSparsity,
+          vsa_->density(), vs.denseSteps, vs.densePrefixBlocks, vs.denseSuffixBlocks, vs.denseQkFix ? 1 : 0,
+          vs.localRadiusT, vs.localRadiusHW, vs.solResidual ? 1 : 0, weights_->qkfixBlocks().size(),
+          stream_ ? stream_->slots() : 0, weightsMb, plan_.totalBytes() / 1048576.0, deviceMb(backend_)));
+    } else {
+      splash::logLine(std::format("H3 DiT M={} L={} C={} Na={} F={} Spad={} VSA tiles={} video_tiles={} topk={} "
+                                  "(sparsity {:.2f}) density={:.4f} qkfix={} stream_slots={} weights_MB={:.0f} "
+                                  "activations_MB={:.0f} device_MB={:.0f}",
+                                  M, layout_.text, layout_.cond, layout_.audio, layout_.frames, layout_.paddedRows(),
+                                  vsa_->tiles(), vsa_->videoTiles(), vsa_->topk(), vs.sparsity, vsa_->density(),
+                                  weights_->qkfixBlocks().size(), stream_ ? stream_->slots() : 0, weightsMb,
+                                  plan_.totalBytes() / 1048576.0, deviceMb(backend_)));
+    }
     return;
   }
   splash::logLine(std::format("H3 DiT M={} L={} C={} Na={} F={} Spad={} window chunk={} radius={} density={:.4f} "
@@ -273,8 +369,8 @@ Dit::BlockBinding Dit::residentBinding(int block) const {
 
 // Kernel order and the MemoryPlan aliases depend on each other: a kernel may only overwrite a slab view whose last
 // reader has been encoded before it (see the lifetimes in video/model/MemoryPlan.mm).
-void Dit::encodeBlock(int block, const BlockBinding &bind, Encoder &e) const {
-  if (vsa_) return encodeVsaBlock(block, bind, e);
+void Dit::encodeBlock(int step, int block, const BlockBinding &bind, Encoder &e) const {
+  if (vsa_) return encodeVsaBlock(step, block, bind, e);
   const model::DitBlockWeights &w = *bind.w;
   const bool qkfix = weights_->qkfixBlocks().count(block) != 0;
   const int32_t M = layout_.rows(), Nin = layout_.innerRows();
@@ -344,7 +440,7 @@ void Dit::encodeBlock(int block, const BlockBinding &bind, Encoder &e) const {
 
 void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const float *videoIn, const float *audioIn,
                   float *videoOut, float *audioOut, ForwardStats &stats,
-                  const std::function<bool()> &cancelled) {
+                  const std::function<bool()> &cancelled, int step) {
   const auto t0 = splash::AwakeClock::now();
   stats = ForwardStats{};
   const size_t videoBytes = static_cast<size_t>(layout_.frames) * layout_.tokensPerFrame * H3_DIT_VIDEO_CHANNELS * 4;
@@ -382,6 +478,9 @@ void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const flo
   metal::CommandTicket running;
   bool pending = false;
   model::WeightStream::Slot *runningSlot = nullptr, *runningQkFix = nullptr;
+  const bool profileOps = profileOpsEnabled();
+  std::map<std::string, double> bucketMs;
+  std::map<std::string, std::pair<double, int>> kernelStats;
   for (int block = 0; block < blocks_; ++block) {
     if (cancelled && cancelled()) {
       // Wait for the block in flight here, so that a GPU fault in it ends the engine as it does without a Cancel:
@@ -401,7 +500,20 @@ void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const flo
       if (qkfixSlot) binding.qkfixWeight = qkfixSlot->tensor[0];
     }
     Encoder e(backend_);
-    encodeBlock(block, binding, e);
+    encodeBlock(step, block, binding, e);
+    if (profileOps) {
+      if (slot) stream_->waitRead(*slot, qkfixSlot);
+      for (const metal::ComputeDispatch &d : e.dispatches()) {
+        const double ms = backend_.submitCommandAsync(std::span<const metal::ComputeDispatch>(&d, 1)).wait().gpuSeconds * 1e3;
+        stats.blocksGpuMs += ms;
+        bucketMs[std::string(opBucket(d.pipelineName))] += ms;
+        auto &ks = kernelStats[d.pipelineName];
+        ks.first += ms;
+        ks.second += 1;
+      }
+      if (slot) stream_->release(*slot, qkfixSlot);
+      continue;
+    }
     if (pending) {
       stats.blocksGpuMs += wait(running) * 1e3;
       if (runningSlot) stream_->release(*runningSlot, runningQkFix);
@@ -415,6 +527,27 @@ void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const flo
   if (pending) stats.blocksGpuMs += wait(running) * 1e3;
   if (pending && runningSlot) stream_->release(*runningSlot, runningQkFix);
   stats.blocksSpanMs = splash::millisecondsSince(blocksStart);
+  if (profileOps && stats.blocksGpuMs > 0.0) {
+    const double tot = stats.blocksGpuMs;
+    std::string bLine = std::format("H3 op-profile step {} GPU={:.1f}ms:", step + 1, tot);
+    std::vector<std::pair<double, std::string>> sortedBuckets;
+    for (const auto &[k, v] : bucketMs) sortedBuckets.push_back({v, k});
+    std::sort(sortedBuckets.begin(), sortedBuckets.end(),
+              [](const auto &a, const auto &b) { return a.first > b.first; });
+    for (const auto &[v, k] : sortedBuckets)
+      bLine += std::format(" {}={:.1f}ms({:.1f}%)", k, v, 100.0 * v / tot);
+    splash::logLine(bLine);
+    std::vector<std::tuple<double, int, std::string>> sortedKernels;
+    for (const auto &[k, v] : kernelStats) sortedKernels.push_back({v.first, v.second, k});
+    std::sort(sortedKernels.begin(), sortedKernels.end(),
+              [](const auto &a, const auto &b) { return std::get<0>(a) > std::get<0>(b); });
+    std::string kLine = std::format("H3 top-kernels step {}:", step + 1);
+    const size_t limit = std::min<size_t>(sortedKernels.size(), 8);
+    for (size_t i = 0; i < limit; ++i)
+      kLine += std::format(" {}={:.1f}ms({:.1f}%,n={})", std::get<2>(sortedKernels[i]), std::get<0>(sortedKernels[i]),
+                           100.0 * std::get<0>(sortedKernels[i]) / tot, std::get<1>(sortedKernels[i]));
+    splash::logLine(kLine);
+  }
 
   {
     Encoder e(backend_);
@@ -434,7 +567,10 @@ void DenoisingStage::forward(VideoBatch &batch, StageEvents &events) {
   const ops::VideoGeometry &g = batch.geometry;
   const std::string dir = (weights_ / model::ditDirectory(batch.options.dit)).string();
   std::optional<ops::VsaSpec> vsa;
-  if (model::isFastH3(dir)) vsa = model::fastH3Contract(dir).vsa;
+  if (model::isFastH3(dir)) {
+    vsa = model::fastH3Contract(dir).vsa;
+    applyPikaSparseEnv(*vsa);
+  }
   const std::vector<model::AdapterSpec> specs = model::adapterSpecs(dir, adapters_);
   {
     const bool references = p.references;
@@ -460,7 +596,7 @@ void DenoisingStage::forward(VideoBatch &batch, StageEvents &events) {
       ForwardStats stats;
       dit.forward(p.adaBlocks.data() + size_t(step) * adaStepBlocks, p.adaFinal.data() + size_t(step) * adaStepFinal,
                   video.data(), audio.data(), videoV.data(), audioV.data(), stats,
-                  [&events] { return events.cancelled(); });
+                  [&events] { return events.cancelled(); }, step);
       if (!allFinite(videoV) || !allFinite(audioV)) splash::logWarning("H3 non-finite velocity at step ", step);
       if (step == 0) {
         batch.step0Video = videoV;

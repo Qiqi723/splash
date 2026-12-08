@@ -23,9 +23,20 @@ struct VsaSpec {
   int32_t tileT = 4, tileH = 4, tileW = 4;  // cube of latent tokens (FastH3: 64-token tiles)
   double sparsity = 0.0;                     // fraction of the video tiles each video query drops
   // Dense attention (the manifest's vsa.attention "dense": a DiT without the compression gate, sparsity 0, such as
-  // pika-6's base): every query attends to every row; no gate rows, coarse stage or selection run, and the fine
-  // stage's queries are the consecutive 64-row chunks of the tile order (denseTileBuffer), all full but the last.
+  // pika-6's base): every query attends to every row unless trainingFreeSparsity > 0 enables gate-free sparse routing
+  // on non-protected steps / blocks.
   bool dense = false;
+  // Experimental training-free block-sparse routing on a gate-free (dense-trained) FastH3 DiT (e.g. pika-6):
+  // when > 0 with dense == true, protected steps/blocks run dense chunks while remaining blocks run top-k VSA routing
+  // without the compression gate / compressed branch.
+  double trainingFreeSparsity = 0.0;
+  int32_t denseSteps = 1;         // steps [0, denseSteps) run full dense
+  int32_t densePrefixBlocks = 2;  // blocks [0, densePrefixBlocks) run full dense
+  int32_t denseSuffixBlocks = 0;  // last N blocks run full dense
+  bool denseQkFix = true;         // QKFIX outlier blocks stay full dense
+  int32_t localRadiusT = 1;       // force-keep |dt| <= localRadiusT, |dh|,|dw| <= localRadiusHW (<0 disables)
+  int32_t localRadiusHW = 1;
+  bool solResidual = false;       // Sol-Attn style centroid residual compensation (LSE merge of unselected video tiles)
 };
 
 class VsaTable {
@@ -36,10 +47,16 @@ public:
   [[nodiscard]] int32_t tiles() const { return static_cast<int32_t>(tiles_.size() / 2); }
   [[nodiscard]] int32_t paddedTiles() const { return (tiles() + 31) / 32 * 32; }  // coarse-stage matrices
   [[nodiscard]] int32_t videoTiles() const { return videoTiles_; }
+  [[nodiscard]] int32_t tilesT() const { return tilesT_; }
+  [[nodiscard]] int32_t tilesH() const { return tilesH_; }
+  [[nodiscard]] int32_t tilesW() const { return tilesW_; }
   [[nodiscard]] int32_t videoRows() const { return videoRows_; }
   [[nodiscard]] int32_t rows() const { return static_cast<int32_t>(order_.size()); }
   [[nodiscard]] int32_t topk() const { return topk_; }
   [[nodiscard]] const VsaSpec &spec() const { return spec_; }
+  [[nodiscard]] bool hasCompressionGate() const { return !spec_.dense; }
+  [[nodiscard]] bool hasSparseRouting() const { return !spec_.dense || spec_.trainingFreeSparsity > 0.0; }
+  [[nodiscard]] bool shouldRunDense(int step, int block, bool qkfix) const;
   // fraction of (query, key) pairs the fine stage computes
   [[nodiscard]] double density() const { return density_; }
   [[nodiscard]] const std::vector<int32_t> &order() const { return order_; }      // tile-order row -> packed row
@@ -70,6 +87,7 @@ public:
 private:
   VsaSpec spec_;
   int32_t videoTiles_ = 0, videoRows_ = 0, topk_ = 0;
+  int32_t tilesT_ = 0, tilesH_ = 0, tilesW_ = 0;
   double density_ = 0;
   std::vector<int32_t> order_, inverse_, tiles_, rowTile_, items_, denseTiles_, denseItems_;
   metal::MetalBuffer orderBuffer_, inverseBuffer_, tileBuffer_, rowTileBuffer_, itemBuffer_, denseTileBuffer_,

@@ -136,7 +136,8 @@ inline uint vsa_scan(uint v, threadgroup uint *part, ushort sg, ushort lane, thr
   return before + inc - v;
 }
 
-// grid (T, H), 256 threads. S fp32 [H][Tp][Tp] in (scores), out (softmax rows); SEL int32 [H][V][topk].
+// grid (T, H) (or (V, H) when flags & 8), 256 threads. S fp32 [H][Tp][Tp] in (scores), out (softmax rows unless
+// flags & 8); SEL int32 [H][V][topk]. flags bit2: boost 3D local neighborhood into top-k; bit3: skip softmax writeback.
 kernel void dit_vsa_route(device float *S [[buffer(0)]], device int *SEL [[buffer(1)]],
                           constant VsaParams &p [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
                           ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -147,18 +148,39 @@ kernel void dit_vsa_route(device float *S [[buffer(0)]], device int *SEL [[buffe
   threadgroup uint part[H3_VSA_ROUTE_THREADS / 32];
   threadgroup uint pick[2];
   const int qt = tg.x, h = tg.y, T = p.T;
+  const bool skipSoftmax = (p.flags & 8) != 0;
+  const bool keepLocal = (p.flags & 4) != 0 && skipSoftmax && qt < p.V;
+  if (skipSoftmax && qt >= p.V) return;
   device float *row = S + (ulong(h) * p.Tp + qt) * p.Tp;
+  const int loadN = skipSoftmax ? p.V : T;
+  const int plane = p.tilesH * p.tilesW;
+  const int qt_t = keepLocal && plane > 0 ? qt / plane : 0;
+  const int qt_rem = keepLocal && plane > 0 ? qt % plane : 0;
+  const int qt_h = keepLocal && p.tilesW > 0 ? qt_rem / p.tilesW : 0;
+  const int qt_w = keepLocal && p.tilesW > 0 ? qt_rem % p.tilesW : 0;
+  const int radT = p.localRadii & 0xFFFF;
+  const int radHW = (p.localRadii >> 16) & 0xFFFF;
   float m = -INFINITY;
-  for (int j = tid; j < T; j += H3_VSA_ROUTE_THREADS) {
-    const float s = row[j];
+  for (int j = tid; j < loadN; j += H3_VSA_ROUTE_THREADS) {
+    float s = row[j];
+    if (keepLocal && j < p.V) {
+      if (j == qt) {
+        s = 2e30f;
+      } else if (plane > 0 && p.tilesW > 0) {
+        const int jt = j / plane, jrem = j % plane, jh = jrem / p.tilesW, jw = jrem % p.tilesW;
+        if (abs(jt - qt_t) <= radT && abs(jh - qt_h) <= radHW && abs(jw - qt_w) <= radHW) s = 1e30f;
+      }
+    }
     sc[j] = s;
-    m = max(m, s);
+    if (!skipSoftmax) m = max(m, s);
   }
-  m = simd_max(m);
-  if (lane == 0) red[sg] = m;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  m = red[0];
-  for (ushort i = 1; i < H3_VSA_ROUTE_THREADS / 32; ++i) m = max(m, red[i]);
+  if (!skipSoftmax) {
+    m = simd_max(m);
+    if (lane == 0) red[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = red[0];
+    for (ushort i = 1; i < H3_VSA_ROUTE_THREADS / 32; ++i) m = max(m, red[i]);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (qt < p.V) {  // top-k of the video key tiles [0, V)
     const int V = p.V;
@@ -211,6 +233,7 @@ kernel void dit_vsa_route(device float *S [[buffer(0)]], device int *SEL [[buffe
       }
     }
   }
+  if (skipSoftmax) return;
   // every thread is done reading the scores of the top-k before the softmax overwrites them
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // softmax over the T real tiles, written back over the scores (pad columns zero)
@@ -345,10 +368,10 @@ inline void vsa_ranges(constant VsaParams &p, device const int2 *tiles, device c
   if (ra >= 0) body(ra, re);
 }
 
-// normalized bf16 store of the rows < rowEnd of one 16-row block
+// normalized bf16 store of the rows < rowEnd of one 16-row block (reduces lA / lB in place across the 4 row lanes)
 template <bool A9, class OT>
-inline void vsa_store(thread OT &oT, float lA, float lB, int h, int q0, int rowEnd, ushort r0, ushort cb,
-                      device bfloat *O) {
+inline void vsa_store(thread OT &oT, thread float &lA, thread float &lB, int h, int q0, int rowEnd, ushort r0,
+                      ushort cb, device bfloat *O) {
   lA += simd_shuffle_xor(lA, ushort(1));
   lA += simd_shuffle_xor(lA, ushort(8));
   lB += simd_shuffle_xor(lB, ushort(1));
@@ -385,6 +408,7 @@ kernel void dit_vsa_attention_impl(device uchar *Qb [[buffer(0)]], device uchar 
                                    device const float *sq [[buffer(4)]], device const float *sk [[buffer(5)]],
                                    constant VsaParams &p [[buffer(6)]], device const int *items [[buffer(7)]],
                                    device const int2 *tiles [[buffer(8)]], device const int *SEL [[buffer(9)]],
+                                   device float2 *LSE [[buffer(10)]],
                                    uint tgx [[threadgroup_position_in_grid]],
                                    ushort sg [[simdgroup_index_in_threadgroup]],
                                    ushort lane [[thread_index_in_simdgroup]]) {
@@ -431,13 +455,108 @@ kernel void dit_vsa_attention_impl(device uchar *Qb [[buffer(0)]], device uchar 
   };
   vsa_ranges(p, tiles, SEL, h, qt, body);
   vsa_store<A9>(oT0, lA0, lB0, h, q0, tq.x + tq.y, r0, cb, O);
+  if ((p.flags & 16) && cb == 0 && qt < p.V) {
+    const int rowEnd = tq.x + tq.y;
+    const int rowA = q0 + r0, rowB = rowA + 8;
+    const ulong lseBase = ulong(h) * p.Spad;
+    if (rowA < rowEnd) LSE[lseBase + rowA] = float2(mA0, lA0);
+    if (rowB < rowEnd) LSE[lseBase + rowB] = float2(mB0, lB0);
+  }
 }
 template [[host_name("dit_vsa_attention")]] [[kernel]] void dit_vsa_attention_impl<false>(
     device uchar *, device uchar *, device half *, device bfloat *, device const float *, device const float *,
-    constant VsaParams &, device const int *, device const int2 *, device const int *, uint, ushort, ushort);
+    constant VsaParams &, device const int *, device const int2 *, device const int *, device float2 *, uint, ushort,
+    ushort);
 template [[host_name("dit_vsa_attention_a9")]] [[kernel]] void dit_vsa_attention_impl<true>(
     device uchar *, device uchar *, device half *, device bfloat *, device const float *, device const float *,
-    constant VsaParams &, device const int *, device const int2 *, device const int *, uint, ushort, ushort);
+    constant VsaParams &, device const int *, device const int2 *, device const int *, device float2 *, uint, ushort,
+    ushort);
+
+// Sol-Attn style centroid residual merge: for every video query tile qt in [0, V), approximates all unselected video
+// key tiles j by their pooled centroid (PK[h][j] - kmean[h], PV[h][j]) weighted by tile size n_j = tiles[j].y, and
+// merges them into O using the fine stage's exact (m, l) LSE. Single pass over PK/PV (8 simdgroups x 8 rows = 64 rows).
+// grid (V, H), 256 threads (8 simdgroups x 32 lanes, 4 head dims per lane).
+kernel void dit_vsa_residual_merge(device const half *Qh [[buffer(0)]], device const float *PK [[buffer(1)]],
+                                   device const float *PV [[buffer(2)]], device const float *kmean [[buffer(3)]],
+                                   device const int2 *tiles [[buffer(4)]], device const int *SEL [[buffer(5)]],
+                                   device const float2 *LSE [[buffer(6)]], device bfloat *O [[buffer(7)]],
+                                   constant VsaParams &p [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+  if (p.topk >= p.V) return;
+  const int qt = int(tg.x), h = int(tg.y), V = p.V;
+  threadgroup atomic_uint sel_bits[(H3_VSA_MAX_TILES + 31) / 32];
+  const int words = (V + 31) / 32;
+  for (int i = int(tid); i < words; i += 256) atomic_store_explicit(&sel_bits[i], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const int *sl = SEL + (ulong(h) * V + qt) * p.topk;
+  for (int u = int(tid); u < p.topk; u += 256) {
+    const int j = sl[u];
+    atomic_fetch_or_explicit(&sel_bits[j >> 5], 1u << (j & 31), memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int2 tq = tiles[qt];
+  const int baseRow = tq.x + int(sg) * 8;
+  const int nRows = clamp(tq.y - int(sg) * 8, 0, 8);
+  if (nRows == 0) return;
+
+  const int d0 = int(lane) * 4;
+  const ulong qHeadBase = ulong(h) * p.Spad;
+  const float4 mu = *(device const float4 *)(kmean + h * 128 + d0);
+  half4 q[8];
+  float4 acc[8];
+  float m[8], l[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    q[k] = k < nRows ? *(device const half4 *)(Qh + (qHeadBase + baseRow + k) * 128 + d0) : half4(0.0h);
+    acc[k] = float4(0.0f);
+    m[k] = -INFINITY;
+    l[k] = 0.0f;
+  }
+
+  device const float *pkH = PK + ulong(h) * p.Tp * 128 + d0;
+  device const float *pvH = PV + ulong(h) * p.Tp * 128 + d0;
+  for (int j = 0; j < V; ++j) {
+    const uint wbits = atomic_load_explicit(&sel_bits[j >> 5], memory_order_relaxed);
+    if ((wbits >> (j & 31)) & 1u) continue;
+    const float log2_nj = log2(float(tiles[j].y));
+    const float4 pk = *(device const float4 *)(pkH + ulong(j) * 128) - mu;
+    const float4 pv = *(device const float4 *)(pvH + ulong(j) * 128);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      if (k >= nRows) break;
+      const float dp = simd_sum(dot(float4(q[k]), pk));
+      const float s = fma(dp, p.qk_scale, log2_nj);
+      if (s > m[k]) {
+        const float c = m[k] > -INFINITY ? exp2(m[k] - s) : 0.0f;
+        m[k] = s;
+        l[k] = fma(l[k], c, 1.0f);
+        acc[k] = fma(acc[k], float4(c), pv);
+      } else if (m[k] > -INFINITY) {
+        const float w = exp2(s - m[k]);
+        l[k] += w;
+        acc[k] = fma(pv, float4(w), acc[k]);
+      }
+    }
+  }
+
+  const ulong lseBase = ulong(h) * p.Spad;
+  for (int k = 0; k < nRows; ++k) {
+    if (!(l[k] > 0.0f)) continue;
+    const int row = baseRow + k;
+    const float2 mlf = LSE[lseBase + row];
+    device vec<bfloat, 4> *op = (device vec<bfloat, 4> *)(O + ulong(row) * H3_DIT_INNER + h * 128 + d0);
+    const float4 of = float4(*op);
+    const float mn = max(mlf.x, m[k]);
+    const float wf = mlf.y > 0.0f ? exp2(mlf.x - mn) * mlf.y : 0.0f;
+    const float cr = exp2(m[k] - mn);
+    const float wr = cr * l[k];
+    const float inv = (wf + wr) > 0.0f ? 1.0f / (wf + wr) : 0.0f;
+    const float4 num = (wf > 0.0f ? of * wf : float4(0.0f)) + acc[k] * cr;
+    *op = vec<bfloat, 4>(num * inv);
+  }
+}
 
 // QKFIX blocks: fp16 Q / K [H][Spad][128] (split dims zeroed) + QS / KS fp32 [H][Spad][4] (dit_qkfix_window_attention)
 template <bool A9>
